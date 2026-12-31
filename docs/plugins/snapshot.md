@@ -106,17 +106,20 @@ The snapshot tool is a command-line utility that can load and analyze snapshots 
 - Recreates the scheduler environment from a snapshot
 - Supports running scheduler actions on the snapshot data
 - Provides detailed logging of operations
+- Shows how a change of queues or nodes would affect the scheduling decisions
 
 ### Usage
 
 ```bash
-snapshot-tool --filename <snapshot-file> [--verbosity <log-level>]
+snapshot-tool --filename <snapshot-file> [--verbosity <log-level>] [--what-if <changes-file>]
 ```
 
 #### Arguments
 
 - `--filename`: Path to the snapshot ZIP file (required)
 - `--verbosity`: Logging verbosity level (default: 4)
+- `--what-if`: Path to a YAML file of Queues and Nodes to change in the snapshot. See [Trying a Change](#trying-a-change)
+- `--what-if-runs`: How many times to replay the snapshot with and without the changes (default: 5)
 
 ### Example
 
@@ -127,6 +130,51 @@ snapshot-tool --filename snapshot.zip
 # Load and analyze a snapshot with increased verbosity
 snapshot-tool --filename snapshot.zip --verbosity 5
 ```
+
+### Trying a Change
+
+`--what-if` shows what the scheduler would do after a change, such as a new quota or another node, without changing the
+cluster. It replays the snapshot with and without the change, and prints the decisions that only one side makes.
+
+To try a new quota for `team-b`, take the queue from the cluster and edit it:
+
+```bash
+kubectl get queues.scheduling.run.ai team-b -o yaml > changes.yaml
+# edit spec.resources in changes.yaml
+snapshot-tool --filename snapshot.zip --what-if changes.yaml --verbosity 0
+```
+
+```
+Queue team-b replaced
+
+Evicted pods in the next scheduling cycle: 0 without the changes, 1 with them
+Longest scheduling cycle: 21ms without the changes, 34ms with them
+
+Decisions only with (+) or only without (-) the changes, and in how many of the runs:
++ evict     default/train-7  queue=team-a  node=node-1  5/5
++ pipeline  default/infer-0  queue=team-b  node=node-1  5/5
+```
+
+- `evict`: the pod is deleted. A pod that is moved to another node has an `evict` and a `pipeline` line.
+- `bind`: the pod starts on the node.
+- `pipeline`: the pod waits for the node until the evicted pods are gone. The next cycle can still give the place to
+  another pod.
+
+The scheduler can choose between equal pods in another way each time, so the tool replays the snapshot several times
+(`--what-if-runs`). `5/5` means that every run made the decision. Pods with a lower count are possible victims, and the
+first line shows how many of them are evicted together. A count like `1/5` can also be chance, and not an effect of the
+change. Use more runs to tell.
+
+The file can hold several objects, as YAML documents or as a `List`. An object with the name of an existing one replaces
+all of it, like `kubectl replace`, and any other object is added. A new node needs its labels and `status.allocatable`.
+
+The prediction covers one scheduling cycle, so a large change can cause more evictions in later cycles. Decisions that
+depend on time, such as minimum runtime, use the time of the replay, so use a fresh snapshot. Historical usage is not in
+the snapshot, so time-based fair share is not simulated. A new node has no DRA devices.
+
+The tool runs the real scheduling cycle, so it is as slow as the scheduler. `Longest scheduling cycle` shows whether the
+change would slow the scheduler down. Runs are not repeated after a minute. If a cycle reaches the scenario search budget,
+the prediction also depends on the speed of the machine.
 
 ## Implementation Details
 

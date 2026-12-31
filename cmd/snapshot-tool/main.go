@@ -19,15 +19,18 @@ import (
 
 	nrtfake "github.com/k8stopologyawareschedwg/noderesourcetopology-api/pkg/generated/clientset/versioned/fake"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	version "k8s.io/apimachinery/pkg/version"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	clientfeatures "k8s.io/client-go/features"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/actions"
 	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/cache"
+	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/conf"
 	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/conf_util"
 	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/framework"
 	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/log"
@@ -44,6 +47,9 @@ func main() {
 	filename := fs.String("filename", "", "location of the zipped JSON file")
 	cpuprofile := fs.String("cpuprofile", "", "write cpu profile to file")
 	memprofile := fs.String("memprofile", "", "write memory profile to file")
+	whatIf := fs.String("what-if", "", "YAML file of Queues and Nodes to change in the snapshot. "+
+		"Prints the scheduling decisions that the changes add and remove")
+	whatIfRuns := fs.Int("what-if-runs", 5, "how many times --what-if replays the snapshot with and without the changes")
 
 	_ = fs.Parse(os.Args[1:])
 	if filename == nil || len(*filename) == 0 {
@@ -75,26 +81,18 @@ func main() {
 	actions.InitDefaultActions()
 	plugins.InitDefaultPlugins()
 
-	kubeClient, kaiClient, nrtClient := loadClientsWithSnapshot(snapshot.RawObjects, snapshot.Discovery)
-
-	schedulerCacheParams := &cache.SchedulerCacheParams{
-		KubeClient:                  kubeClient,
-		KAISchedulerClient:          kaiClient,
-		NRTClient:                   nrtClient,
-		SchedulerName:               snapshot.SchedulerParams.SchedulerName,
-		NodePoolParams:              snapshot.SchedulerParams.PartitionParams,
-		RestrictNodeScheduling:      snapshot.SchedulerParams.RestrictSchedulingNodes,
-		DetailedFitErrors:           snapshot.SchedulerParams.DetailedFitErrors,
-		ScheduleCSIStorage:          snapshot.SchedulerParams.ScheduleCSIStorage,
-		FullHierarchyFairness:       snapshot.SchedulerParams.FullHierarchyFairness,
-		AllowConsolidatingReclaim:   snapshot.SchedulerParams.AllowConsolidatingReclaim,
-		NumOfStatusRecordingWorkers: snapshot.SchedulerParams.NumOfStatusRecordingWorkers,
-		MaxStatusUpdateRetries:      snapshot.SchedulerParams.MaxStatusUpdateRetries,
-		StuckInReleasingThreshold:   snapshot.SchedulerParams.StuckInReleasingThreshold,
-		DiscoveryClient:             kubeClient.Discovery(),
+	if *whatIf != "" {
+		changed, err := loadSnapshot(*filename)
+		if err != nil {
+			log.InfraLogger.Fatalf("Failed to load snapshot: %v", err)
+		}
+		if err := runWhatIf(snapshot, changed, *whatIf, *whatIfRuns, os.Stdout); err != nil {
+			log.InfraLogger.Fatalf("Failed to run what-if: %v", err)
+		}
+		return
 	}
 
-	schedulerCache, err := cache.New(schedulerCacheParams)
+	schedulerCache, err := newSchedulerCache(snapshot)
 	if err != nil {
 		log.InfraLogger.Fatalf("Failed to create scheduler cache: %v", err)
 	}
@@ -123,18 +121,7 @@ func main() {
 	}
 	defer framework.CloseSession(ssn)
 
-	actionDurations := make(map[string]time.Duration)
-	actions, _ := conf_util.GetActionsFromConfig(snapshot.Config)
-	for _, action := range actions {
-		log.InfraLogger.SetAction(string(action.Name()))
-		metrics.SetCurrentAction(string(action.Name()))
-		actionStartTime := time.Now()
-		action.Execute(ssn)
-		elapsed := time.Since(actionStartTime)
-		metrics.UpdateActionDuration(string(action.Name()), metrics.Duration(actionStartTime))
-		log.InfraLogger.V(2).Infof("Action <%s> completed in %v", action.Name(), elapsed)
-		actionDurations[string(action.Name())] = elapsed
-	}
+	actionDurations := runActions(ssn, snapshot.Config)
 
 	if *memprofile != "" {
 		f, err := os.Create(*memprofile)
@@ -152,6 +139,22 @@ func main() {
 	totalDuration := time.Since(runStart)
 	log.InfraLogger.V(2).Infof("Snapshot tool run completed in %v", totalDuration)
 	printRunSummary(totalDuration, actionDurations)
+}
+
+func runActions(ssn *framework.Session, config *conf.SchedulerConfiguration) map[string]time.Duration {
+	actionDurations := make(map[string]time.Duration)
+	actions, _ := conf_util.GetActionsFromConfig(config)
+	for _, action := range actions {
+		log.InfraLogger.SetAction(string(action.Name()))
+		metrics.SetCurrentAction(string(action.Name()))
+		actionStartTime := time.Now()
+		action.Execute(ssn)
+		elapsed := time.Since(actionStartTime)
+		metrics.UpdateActionDuration(string(action.Name()), metrics.Duration(actionStartTime))
+		log.InfraLogger.V(2).Infof("Action <%s> completed in %v", action.Name(), elapsed)
+		actionDurations[string(action.Name())] = elapsed
+	}
+	return actionDurations
 }
 
 type runSummary struct {
@@ -223,8 +226,36 @@ func loadSnapshot(filename string) (*snapshot.Snapshot, error) {
 	return nil, os.ErrNotExist
 }
 
+func newSchedulerCache(snapshot *snapshot.Snapshot) (cache.Cache, error) {
+	kubeClient, kaiClient, nrtClient := loadClientsWithSnapshot(snapshot.RawObjects, snapshot.Discovery)
+
+	schedulerCacheParams := &cache.SchedulerCacheParams{
+		KubeClient:                  kubeClient,
+		KAISchedulerClient:          kaiClient,
+		NRTClient:                   nrtClient,
+		SchedulerName:               snapshot.SchedulerParams.SchedulerName,
+		NodePoolParams:              snapshot.SchedulerParams.PartitionParams,
+		RestrictNodeScheduling:      snapshot.SchedulerParams.RestrictSchedulingNodes,
+		DetailedFitErrors:           snapshot.SchedulerParams.DetailedFitErrors,
+		ScheduleCSIStorage:          snapshot.SchedulerParams.ScheduleCSIStorage,
+		FullHierarchyFairness:       snapshot.SchedulerParams.FullHierarchyFairness,
+		AllowConsolidatingReclaim:   snapshot.SchedulerParams.AllowConsolidatingReclaim,
+		NumOfStatusRecordingWorkers: snapshot.SchedulerParams.NumOfStatusRecordingWorkers,
+		MaxStatusUpdateRetries:      snapshot.SchedulerParams.MaxStatusUpdateRetries,
+		StuckInReleasingThreshold:   snapshot.SchedulerParams.StuckInReleasingThreshold,
+		DiscoveryClient:             kubeClient.Discovery(),
+	}
+
+	return cache.New(schedulerCacheParams)
+}
+
 func loadClientsWithSnapshot(rawObjects *snapshot.RawKubernetesObjects, discoverySnapshot *snapshot.DiscoverySnapshot) (kubernetes.Interface, *kaischedulerfake.Clientset, *nrtfake.Clientset) {
 	kubeClient := fake.NewSimpleClientset()
+	// In a cluster an evicted pod is still there, terminating, for the rest of the cycle. The fake client would remove it
+	// at once, and a second eviction of it in the same cycle, from the node it was moved to, would fail.
+	kubeClient.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		return true, nil, nil
+	})
 	kaiClient := kaischedulerfake.NewSimpleClientset()
 	nrtClient := nrtfake.NewSimpleClientset()
 
