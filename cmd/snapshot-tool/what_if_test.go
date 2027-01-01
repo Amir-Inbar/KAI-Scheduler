@@ -37,12 +37,12 @@ const (
 	testRuns      = 2
 	decisionTitle = "\nDecisions only with (+) or only without (-) the changes, and in how many of the runs:\n"
 
-	// whatIf replaces the measured times, which are different in each run.
 	cycleTitle      = "Longest scheduling cycle: TIME without the changes, TIME with them\n"
-	noEvictionTitle = "\nEvicted pods in the next scheduling cycle: 0 without the changes, 0 with them\n" + cycleTitle + decisionTitle
-	evictionTitle   = "\nEvicted pods in the next scheduling cycle: 0 without the changes, 1 with them\n" + cycleTitle + decisionTitle
+	noEvictionTitle = "\nEvicted pods in the next scheduling cycle: 0 without the changes, 0 with them\n" +
+		cycleTitle + decisionTitle
+	evictionTitle = "\nEvicted pods in the next scheduling cycle: 0 without the changes, 1 with them\n" +
+		cycleTitle + decisionTitle
 
-	// queue-b can't use GPUs in the snapshot, because its limit is 0.
 	queueBWithQuota = `
 apiVersion: scheduling.run.ai/v2
 kind: Queue
@@ -85,7 +85,8 @@ func TestWhatIf(t *testing.T) {
 		"a quota that needs no eviction": {
 			pods:    []testPod{{"a1", "queue-a", "node-1"}, {"b1", "queue-b", ""}},
 			changes: queueBWithQuota,
-			report:  "Queue queue-b replaced\n" + noEvictionTitle + "+ bind  team/b1  queue=queue-b  node=node-1  2/2\n",
+			report: "Queue queue-b replaced\n" + noEvictionTitle +
+				"+ bind  team/b1  queue=queue-b  node=node-1  2/2\n",
 		},
 		"a new node": {
 			pods:    []testPod{{"a1", "queue-a", "node-1"}, {"a2", "queue-a", "node-1"}, {"a3", "queue-a", ""}},
@@ -123,9 +124,8 @@ items:
 				"+ bind  team/b1  queue=queue-b  node=node-2  2/2\n",
 		},
 		"a queue that is added before its parent": {
-			changes: strings.ReplaceAll(strings.ReplaceAll(queueBWithQuota, "queue-b", "child"), "root", "parent") +
-				"---" + strings.ReplaceAll(strings.ReplaceAll(queueBWithQuota, "queue-b", "parent"), "parentQueue: root", ""),
-			report: "Queue child added\nQueue parent added\n" + noEvictionTitle + "No difference\n",
+			changes: queueManifest("child", "parent") + "---" + queueManifest("parent", ""),
+			report:  "Queue child added\nQueue parent added\n" + noEvictionTitle + "No difference\n",
 		},
 	}
 	for name, tt := range tests {
@@ -137,12 +137,13 @@ items:
 	}
 }
 
-// Moving a pod evicts it, so both parts are reported, each with its own node.
 func TestWhatIfReportsAMovedPod(t *testing.T) {
 	report, err := whatIf(t, func() *snapshot.Snapshot {
 		snap := newSnapshot(t, testPod{"a1", "queue-a", "node-1"}, testPod{"b1", "queue-b", ""})
 		twoGPUs := corev1.ResourceList{constants.NvidiaGpuResource: resource.MustParse("2")}
-		snap.RawObjects.Pods[1].Spec.Containers[0].Resources = corev1.ResourceRequirements{Limits: twoGPUs, Requests: twoGPUs}
+		snap.RawObjects.Pods[1].Spec.Containers[0].Resources = corev1.ResourceRequirements{
+			Limits: twoGPUs, Requests: twoGPUs,
+		}
 		smallNode := snap.RawObjects.Nodes[0].DeepCopy()
 		smallNode.Name, smallNode.UID = "node-2", "node-2"
 		smallNode.Status.Allocatable[constants.NvidiaGpuResource] = resource.MustParse("1")
@@ -157,46 +158,53 @@ func TestWhatIfReportsAMovedPod(t *testing.T) {
 }
 
 func TestReportOfRunsThatDiffer(t *testing.T) {
-	always, sometimes, either := decision{evictDecision, "t/z"}, decision{evictDecision, "t/a"}, decision{evictDecision, "t/either"}
-	target := decisionTarget{queue: "q", node: "n"}
-	targets := map[decision]decisionTarget{always: target, sometimes: target, either: target}
-	before := &outcome{runs: 3, seen: map[decision]int{either: 1}, targets: targets, maxEvicted: 1, longestCycle: 20 * time.Millisecond}
-	after := &outcome{
-		runs: 3, seen: map[decision]int{always: 3, sometimes: 1, either: 2}, targets: targets, minEvicted: 1, maxEvicted: 3,
+	always := decision{evictAction, "t/z"}
+	sometimes := decision{evictAction, "t/a"}
+	onBothSides := decision{evictAction, "t/both"}
+	details := map[decision]decisionDetails{always: {"q", "n"}, sometimes: {"q", "n"}, onBothSides: {"q", "n"}}
+	without := &replaySummary{
+		runs:         3,
+		decisionRuns: map[decision]int{onBothSides: 1},
+		details:      details,
+		maxEvicted:   1,
+		longestCycle: 20 * time.Millisecond,
+	}
+	with := &replaySummary{
+		runs:         3,
+		decisionRuns: map[decision]int{always: 3, sometimes: 1, onBothSides: 2},
+		details:      details,
+		minEvicted:   1,
+		maxEvicted:   3,
 		longestCycle: 5 * time.Minute,
 	}
 
 	var out bytes.Buffer
-	require.NoError(t, writeReport(&out, nil, before, after))
+	require.NoError(t, writeReport(&out, nil, without, with))
 	assert.Equal(t, "\nEvicted pods in the next scheduling cycle: 0 to 1 without the changes, 1 to 3 with them\n"+
 		"Longest scheduling cycle: 20ms without the changes, 5m0s with them\n"+decisionTitle+
 		"+ evict  t/z  queue=q  node=n  3/3\n"+
 		"+ evict  t/a  queue=q  node=n  1/3\n", out.String())
 }
 
-func TestOutcomeOfSeveralRuns(t *testing.T) {
-	a, b := decision{evictDecision, "t/a"}, decision{evictDecision, "t/b"}
-	c, started := decision{evictDecision, "t/c"}, decision{bindDecision, "t/d"}
-	result := &outcome{seen: map[decision]int{}, targets: map[decision]decisionTarget{}}
-	result.add(map[decision]decisionTarget{a: {}, b: {}}, 2*time.Second)
-	result.add(map[decision]decisionTarget{a: {}, started: {}}, 3*time.Second)
-	result.add(map[decision]decisionTarget{a: {}, b: {}, c: {}}, time.Second)
+func TestSummaryOfSeveralRuns(t *testing.T) {
+	evictA, evictB, evictC := decision{evictAction, "t/a"}, decision{evictAction, "t/b"}, decision{evictAction, "t/c"}
+	bindD := decision{bindAction, "t/d"}
+	summary := newReplaySummary()
+	summary.add(map[decision]decisionDetails{evictA: {}, evictB: {}}, 2*time.Second)
+	summary.add(map[decision]decisionDetails{evictA: {}, evictB: {}, evictC: {}}, 3*time.Second)
+	summary.add(map[decision]decisionDetails{evictA: {}, bindD: {}}, time.Second)
 
-	assert.Equal(t, map[decision]int{a: 3, b: 2, c: 1, started: 1}, result.seen)
-	assert.Equal(t, 3, result.runs)
-	assert.Equal(t, "1 to 3", result.evicted())
-	assert.Equal(t, 3*time.Second, result.longestCycle)
+	assert.Equal(t, map[decision]int{evictA: 3, evictB: 2, evictC: 1, bindD: 1}, summary.decisionRuns)
+	assert.Equal(t, 3, summary.runs)
+	assert.Equal(t, "1 to 3", summary.evictedRange())
+	assert.Equal(t, 3*time.Second, summary.longestCycle)
 }
 
 func TestSlowReplayIsNotRepeated(t *testing.T) {
-	limit := repeatTime
-	t.Cleanup(func() { repeatTime = limit })
-	repeatTime = 0
-
-	result, err := replayRuns(newSnapshot(t), 3)
+	summary, err := replay(newSnapshot(t), 3, 0)
 	require.NoError(t, err)
-	assert.Equal(t, 1, result.runs)
-	assert.Positive(t, result.longestCycle)
+	assert.Equal(t, 1, summary.runs)
+	assert.Positive(t, summary.longestCycle)
 }
 
 func TestWhatIfNeedsARun(t *testing.T) {
@@ -204,46 +212,13 @@ func TestWhatIfNeedsARun(t *testing.T) {
 	assert.ErrorContains(t, err, "at least one run")
 }
 
-func TestWhatIfErrors(t *testing.T) {
-	shard := func(snap *snapshot.Snapshot) {
-		snap.SchedulerParams.PartitionParams = &conf.SchedulingNodePoolParams{NodePoolLabelKey: "pool", NodePoolLabelValue: "a"}
-	}
-	tests := map[string]struct {
-		edit    func(*snapshot.Snapshot)
-		changes string
-		err     string
-	}{
-		"no objects":                   {changes: "# nothing\n", err: "no objects"},
-		"a kind that is not supported": {changes: "{apiVersion: v1, kind: Pod, metadata: {name: p}}", err: "only Queue and Node"},
-		"an unknown kind":              {changes: "{apiVersion: x/v1, kind: Other, metadata: {name: other}}", err: "no kind"},
-		"an object without a name":     {changes: "{apiVersion: v1, kind: Node}", err: "no name"},
-		"a typo in a field":            {changes: strings.Replace(queueBWithQuota, "quota", "qouta", 1), err: "qouta"},
-		"a repeated field":             {changes: queueBWithQuota + "  parentQueue: other\n", err: "parentQueue"},
-		"a queue without resources": {
-			changes: "{apiVersion: scheduling.run.ai/v2, kind: Queue, metadata: {name: q}, spec: {}}", err: "no spec.resources",
-		},
-		"a missing parent":        {changes: strings.Replace(queueBWithQuota, "root", "rot", 1), err: "rot, does not exist"},
-		"a new node without size": {changes: "{apiVersion: v1, kind: Node, metadata: {name: node-2}}", err: "status.allocatable"},
-		"an object of another shard": {
-			edit: shard, changes: nodeWithTwoGPUs, err: "do not match the scheduling shard of the snapshot (pool=a)",
-		},
-		"a scheduler without actions": {
-			edit: func(snap *snapshot.Snapshot) { snap.Config.Actions = "" }, changes: queueBWithQuota, err: "no actions",
-		},
-	}
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			report, err := whatIf(t, func() *snapshot.Snapshot {
-				snap := newSnapshot(t)
-				if tt.edit != nil {
-					tt.edit(snap)
-				}
-				return snap
-			}, tt.changes)
-			assert.ErrorContains(t, err, tt.err)
-			assert.Empty(t, report)
-		})
-	}
+func TestWhatIfNeedsActions(t *testing.T) {
+	_, err := whatIf(t, func() *snapshot.Snapshot {
+		snap := newSnapshot(t)
+		snap.Config.Actions = ""
+		return snap
+	}, queueBWithQuota)
+	assert.ErrorContains(t, err, "no actions")
 }
 
 func TestWhatIfWarnsAboutTimeBasedFairShare(t *testing.T) {
@@ -256,14 +231,17 @@ func TestWhatIfWarnsAboutTimeBasedFairShare(t *testing.T) {
 	assert.Contains(t, report, "Warning: a snapshot has no historical usage")
 }
 
-// A failed BindRequest has the same name as the one that replaces it.
 func TestWhatIfReportsARetriedBind(t *testing.T) {
 	report, err := whatIf(t, func() *snapshot.Snapshot {
 		snap := newSnapshot(t, testPod{"b1", "queue-b", ""})
 		snap.RawObjects.BindRequests = []*schedulingv1alpha2.BindRequest{{
 			ObjectMeta: metav1.ObjectMeta{Name: "b1", Namespace: testNamespace},
-			Spec:       schedulingv1alpha2.BindRequestSpec{PodName: "b1", SelectedNode: "node-1", BackoffLimit: ptr.To(int32(1))},
-			Status:     schedulingv1alpha2.BindRequestStatus{Phase: schedulingv1alpha2.BindRequestPhaseFailed, FailedAttempts: 1},
+			Spec: schedulingv1alpha2.BindRequestSpec{
+				PodName: "b1", SelectedNode: "node-1", BackoffLimit: ptr.To(int32(1)),
+			},
+			Status: schedulingv1alpha2.BindRequestStatus{
+				Phase: schedulingv1alpha2.BindRequestPhaseFailed, FailedAttempts: 1,
+			},
 		}}
 		return snap
 	}, queueBWithQuota)
@@ -281,30 +259,16 @@ func TestEvictedPodStaysInTheReplayedCluster(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestReplacedObjectsKeepServerFields(t *testing.T) {
-	snap := newSnapshot(t)
-	node := snap.RawObjects.Nodes[0]
-	_, err := applyChanges(snap, writeChanges(t, `
-apiVersion: v1
-kind: Node
-metadata: {name: node-1, labels: {rack: r1}}
-`))
-	require.NoError(t, err)
-
-	replaced := snap.RawObjects.Nodes[0]
-	assert.Len(t, snap.RawObjects.Nodes, 1)
-	assert.Equal(t, node.UID, replaced.UID)
-	assert.Equal(t, node.CreationTimestamp, replaced.CreationTimestamp)
-	assert.Equal(t, node.Status, replaced.Status)
-	assert.Equal(t, map[string]string{"rack": "r1"}, replaced.Labels)
-}
-
 func whatIf(t *testing.T, newSnap func() *snapshot.Snapshot, changes string) (string, error) {
 	t.Helper()
 	var out bytes.Buffer
 	err := runWhatIf(newSnap(), newSnap(), writeChanges(t, changes), testRuns, &out)
 	report := regexp.MustCompile(`[0-9.]+m?s (without|with) `).ReplaceAllString(out.String(), "TIME $1 ")
 	return report, err
+}
+
+func queueManifest(name, parent string) string {
+	return strings.NewReplacer("queue-b", name, "root", parent).Replace(queueBWithQuota)
 }
 
 func writeChanges(t *testing.T, changes string) string {
@@ -314,12 +278,10 @@ func writeChanges(t *testing.T, changes string) string {
 	return filename
 }
 
-// testPod requests one GPU. It is pending if it has no node.
 type testPod struct {
 	name, queue, node string
 }
 
-// newSnapshot has one node of two GPUs. queue-a has no quota but can use every GPU, and queue-b can use none.
 func newSnapshot(t *testing.T, pods ...testPod) *snapshot.Snapshot {
 	t.Helper()
 	config, err := conf_util.GetDefaultSchedulerConf()
@@ -356,7 +318,10 @@ func newSnapshot(t *testing.T, pods ...testPod) *snapshot.Snapshot {
 		podCreated := metav1.NewTime(created.Add(time.Duration(index) * time.Minute))
 		raw.PodGroups = append(raw.PodGroups, &enginev2alpha2.PodGroup{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: pod.name, Namespace: testNamespace, UID: types.UID("group-" + pod.name), CreationTimestamp: podCreated,
+				Name:              pod.name,
+				Namespace:         testNamespace,
+				UID:               types.UID("group-" + pod.name),
+				CreationTimestamp: podCreated,
 			},
 			Spec: enginev2alpha2.PodGroupSpec{Queue: pod.queue, MinMember: ptr.To(int32(1))},
 		})

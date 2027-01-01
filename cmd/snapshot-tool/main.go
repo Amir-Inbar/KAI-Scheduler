@@ -249,13 +249,14 @@ func newSchedulerCache(snapshot *snapshot.Snapshot) (cache.Cache, error) {
 	return cache.New(schedulerCacheParams)
 }
 
+func keepEvictedPodsUntilCycleEnds(kubeClient *fake.Clientset) {
+	ignoreDelete := func(k8stesting.Action) (bool, k8sruntime.Object, error) { return true, nil, nil }
+	kubeClient.PrependReactor("delete", "pods", ignoreDelete)
+}
+
 func loadClientsWithSnapshot(rawObjects *snapshot.RawKubernetesObjects, discoverySnapshot *snapshot.DiscoverySnapshot) (kubernetes.Interface, *kaischedulerfake.Clientset, *nrtfake.Clientset) {
 	kubeClient := fake.NewSimpleClientset()
-	// In a cluster an evicted pod is still there, terminating, for the rest of the cycle. The fake client would remove it
-	// at once, and a second eviction of it in the same cycle, from the node it was moved to, would fail.
-	kubeClient.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
-		return true, nil, nil
-	})
+	keepEvictedPodsUntilCycleEnds(kubeClient)
 	kaiClient := kaischedulerfake.NewSimpleClientset()
 	nrtClient := nrtfake.NewSimpleClientset()
 
